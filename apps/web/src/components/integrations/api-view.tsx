@@ -339,6 +339,7 @@ const ERRORS: Array<[string, string]> = [
 
 const MCP_READ_TOOLS = [
   "list_workspaces",
+  "get_totals_all_workspaces",
   "get_setup",
   "get_summary",
   "get_spending",
@@ -359,6 +360,8 @@ const MCP_READ_TOOLS = [
 const MCP_WRITE_TOOLS = [
   "record_transaction",
   "update_transaction",
+  "void_transaction",
+  "attach_file_to_transaction",
   "create_category",
   "create_account",
   "create_subscription",

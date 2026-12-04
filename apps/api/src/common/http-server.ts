@@ -9,6 +9,9 @@ import { originCheck } from "./origin-check.js";
 import { requestContext, requestIdOf, restoreRequestContext } from "./request-context.js";
 import { parseTrustProxy } from "./trust-proxy.js";
 
+/** Room for one 12 MB file in base64 plus the JSON-RPC envelope. */
+export const MCP_BODY_LIMIT = "17mb";
+
 export type HttpOptions = {
   appUrl: string;
   trustProxy: string;
@@ -54,6 +57,10 @@ export function configureHttpServer(app: NestExpressApplication, options: HttpOp
   const keepRaw = (request: AppRequest, _response: unknown, buffer: Buffer) => {
     request.rawBody = buffer;
   };
+  // MCP clients send attachments inline as base64 (a 12 MB file is ~16 MB of
+  // text); everything else keeps the small limit. The first parser to read a
+  // body wins, so this one must come first.
+  server.use("/api/mcp", express.json({ limit: MCP_BODY_LIMIT, verify: keepRaw as never }));
   server.use(express.json({ limit: "2mb", verify: keepRaw as never }));
   server.use(express.urlencoded({ extended: false, limit: "2mb" }));
   // Body parsers finish outside the request's async context; re-enter it.

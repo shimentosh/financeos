@@ -66,6 +66,13 @@ export const transactionUpdate = transactionInput.partial().extend({
 });
 export type TransactionUpdate = z.input<typeof transactionUpdate>;
 
+/** Taking a transaction out of the books (a mistake, a duplicate); the row stays, voided, in the history. */
+export const transactionVoid = z.object({
+  transactionId: uuid,
+  reason: shortText.nullish(),
+});
+export type TransactionVoid = z.input<typeof transactionVoid>;
+
 export const transactionQuery = pagination.extend({
   from: dayString.optional(),
   to: dayString.optional(),

@@ -75,6 +75,7 @@ export type CopilotActionsInput = z.input<typeof copilotActionsInput>;
 export const COPILOT_ACTION_KINDS = [
   "record_transaction",
   "update_transaction",
+  "void_transaction",
   "create_category",
   "create_account",
   "create_project",

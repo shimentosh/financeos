@@ -4,6 +4,7 @@ import type { CopilotAction, CopilotActionKind, CopilotActionOutcome, CopilotMes
 import {
   AlertTriangle,
   ArrowUpRight,
+  Ban,
   Brain,
   Briefcase,
   Check,
@@ -33,6 +34,7 @@ import { invalidateApiCache } from "@/lib/use-api";
 const ICONS: Record<CopilotActionKind, LucideIcon> = {
   record_transaction: Receipt,
   update_transaction: Pencil,
+  void_transaction: Ban,
   create_category: FolderPlus,
   create_account: Wallet,
   create_project: Briefcase,

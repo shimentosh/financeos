@@ -250,6 +250,129 @@ describe("MCP", () => {
     expect(bad.result.content[0]?.text).toMatch(/No account called "Nope"/);
     expect(await mcp.handle(ctx, true, rpc("unknown/method"))).toMatchObject({ error: { code: -32601 } });
   });
+
+  type CallResult = { result: { isError: boolean; structuredContent: Record<string, unknown>; content: Array<{ text: string }> } };
+  const call = async (ctx: WorkspaceContext, name: string, args: Record<string, unknown>) =>
+    (await mcp.handle(ctx, true, rpc("tools/call", { name, arguments: args }))) as CallResult;
+  const balanceOf = async (ctx: WorkspaceContext, id: string) => (await accounts.list(ctx)).find((a) => a.id === id)?.balance;
+
+  it("voids a duplicate: balances move back and the row stays in the history", async () => {
+    const ctx = asSystem(user.personal, "api");
+    const tools = (await mcp.handle(ctx, true, rpc("tools/list"))) as {
+      result: { tools: Array<{ name: string; annotations: { destructiveHint: boolean } }> };
+    };
+    expect(tools.result.tools.find((t) => t.name === "void_transaction")?.annotations.destructiveHint).toBe(true);
+
+    const first = await call(ctx, "record_transaction", { type: "expense", amount: 9, account: "bKash", merchant: "SFX" });
+    const second = await call(ctx, "record_transaction", { type: "expense", amount: 9, account: "bKash", merchant: "SFX" });
+    expect(await balanceOf(user.personal, bkash)).toBe(500_000 - 1_800);
+
+    const voided = await call(ctx, "void_transaction", { transactionId: second.result.structuredContent.id, reason: "duplicate" });
+    expect(voided.result.isError).toBe(false);
+    expect(await transactions.get(user.personal, second.result.structuredContent.id as string)).toMatchObject({ status: "void" });
+    expect(await transactions.get(user.personal, first.result.structuredContent.id as string)).toMatchObject({ status: "posted" });
+    expect(await balanceOf(user.personal, bkash)).toBe(500_000 - 900);
+
+    const again = await call(ctx, "void_transaction", { transactionId: second.result.structuredContent.id });
+    expect(again.result.isError).toBe(true);
+    expect(again.result.content[0]?.text).toMatch(/already voided/);
+
+    // Another workspace's transaction is out of reach.
+    const elsewhere = await call(asSystem(user.business, "api"), "void_transaction", { transactionId: first.result.structuredContent.id });
+    expect(elsewhere.result.isError).toBe(true);
+    expect(await transactions.get(user.personal, first.result.structuredContent.id as string)).toMatchObject({ status: "posted" });
+  });
+
+  it("attaches files sent as base64, keeping the transaction's other attachments", async () => {
+    const ctx = asSystem(user.personal, "api");
+    const recorded = await call(ctx, "record_transaction", { type: "expense", amount: 50, account: "bKash", merchant: "ElevenLabs" });
+    const id = recorded.result.structuredContent.id as string;
+    const pdf = Buffer.from("%PDF-1.4 invoice").toString("base64");
+    const png = `data:image/png;base64,${Buffer.from("\x89PNG fake").toString("base64")}`;
+
+    const first = await call(ctx, "attach_file_to_transaction", { transactionId: id, fileBase64: pdf, filename: "invoice.pdf" });
+    expect(first.result.isError).toBe(false);
+    const second = await call(ctx, "attach_file_to_transaction", { transactionId: id, fileBase64: png });
+    expect(second.result.isError).toBe(false);
+    // The same file again changes nothing.
+    await call(ctx, "attach_file_to_transaction", { transactionId: id, fileId: first.result.structuredContent.fileId });
+
+    const linked = await db.select().from(transactionAttachments).where(eq(transactionAttachments.transactionId, id));
+    expect(linked.map((row) => row.fileId).sort()).toEqual([first.result.structuredContent.fileId, second.result.structuredContent.fileId].sort());
+    const saved = await transactions.get(user.personal, id);
+    expect(saved.attachmentFileId).toBe(first.result.structuredContent.fileId);
+    expect(saved).toMatchObject({ status: "posted", amount: 5_000 });
+
+    const [file] = await db
+      .select()
+      .from(files)
+      .where(eq(files.id, second.result.structuredContent.fileId as string));
+    expect(file).toMatchObject({ contentType: "image/png", workspaceId: user.personal.workspaceId });
+
+    const refused = await call(ctx, "attach_file_to_transaction", {
+      transactionId: id,
+      fileBase64: Buffer.from("<svg/>").toString("base64"),
+      filename: "x.svg",
+    });
+    expect(refused.result.isError).toBe(true);
+    const missing = await call(ctx, "attach_file_to_transaction", { transactionId: id });
+    expect(missing.result.isError).toBe(true);
+  });
+
+  it("breaks spending down by category and subcategory, and totals every workspace", async () => {
+    const ctx = asSystem(user.personal, "api");
+    const parent = (
+      await db
+        .select()
+        .from(categories)
+        .where(and(eq(categories.workspaceId, user.personal.workspaceId), eq(categories.kind, "expense")))
+        .limit(1)
+    )[0];
+    if (!parent) throw new Error("No default expense category");
+    await call(ctx, "create_category", { name: "Software Tools", parent: parent.name });
+    await call(ctx, "record_transaction", { type: "expense", amount: 300, account: "bKash", category: "Software Tools" });
+    await call(ctx, "record_transaction", { type: "expense", amount: 200, account: "bKash", category: parent.name });
+    await accounts.create(user.business, { name: "Company Bank", kind: "bank", currency: "BDT", openingBalance: 0, openingDate: day });
+    const company = await call(asSystem(user.business, "api"), "record_transaction", { type: "expense", amount: 1000, account: "Company Bank" });
+    expect(company.result.isError).toBe(false);
+
+    const breakdown = await call(ctx, "get_category_breakdown", { from: day, to: day, subcategories: true });
+    const row = (breakdown.result.structuredContent.categories as Array<{ name: string; subcategories: Array<{ name: string }> }>).find(
+      (c) => c.name === parent.name,
+    );
+    expect(row?.subcategories.map((s) => s.name)).toEqual(["Software Tools", "(direct)"]);
+    expect(breakdown.result.structuredContent.total).toMatch(/500/);
+
+    const reach = [user.personal, user.business];
+    const workspaces = {
+      write: true,
+      list: async () => ({
+        workspaces: reach.map((w, i) => ({
+          id: w.workspaceId,
+          name: w.workspaceName,
+          kind: w.workspaceKind,
+          baseCurrency: w.baseCurrency,
+          home: i === 0,
+          canWrite: true,
+        })),
+      }),
+      open: async (id: string) => ({ ctx: asSystem(reach.find((w) => w.workspaceId === id) ?? user.personal, "api"), canWrite: true }),
+    };
+    const totals = (await mcp.handle(
+      ctx,
+      true,
+      rpc("tools/call", { name: "get_totals_all_workspaces", arguments: { from: day, to: day } }),
+      workspaces,
+    )) as CallResult;
+    expect(totals.result.isError).toBe(false);
+    const data = totals.result.structuredContent as {
+      workspaces: Array<{ kind: string; spending: string }>;
+      combined: Array<{ spending: string; workspaces: string[] }>;
+    };
+    expect(data.workspaces.map((w) => w.kind).sort()).toEqual(["business", "personal"]);
+    expect(data.combined[0]?.workspaces).toHaveLength(2);
+    expect(data.combined[0]?.spending).toMatch(/1,500/);
+  });
 });
 
 describe("files and storage", () => {

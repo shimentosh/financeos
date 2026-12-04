@@ -28,6 +28,7 @@ import {
   TYPE_RULES,
   transactionInput,
   transactionUpdate,
+  transactionVoid,
   uuidv7,
 } from "@financeos/core";
 import { Inject, Injectable } from "@nestjs/common";
@@ -41,6 +42,7 @@ import { BudgetsService } from "../planning/budgets.service.js";
 import { CommitmentsService } from "../planning/commitments.service.js";
 import { GoalsService } from "../planning/goals.service.js";
 import { SubscriptionsService } from "../planning/subscriptions.service.js";
+import { StorageService } from "../storage/storage.service.js";
 import { LiabilitiesService } from "../wealth/liabilities.service.js";
 import { ReceivablesService } from "../wealth/receivables.service.js";
 import { AgentMemoryService } from "./agent-memory.service.js";
@@ -155,6 +157,7 @@ export class CopilotActions {
     @Inject(ReceivablesService) private readonly receivables: ReceivablesService,
     @Inject(LiabilitiesService) private readonly liabilities: LiabilitiesService,
     @Inject(AgentMemoryService) private readonly memory: AgentMemoryService,
+    @Inject(StorageService) private readonly storage: StorageService,
   ) {
     this.specs = this.build();
   }
@@ -220,6 +223,57 @@ export class CopilotActions {
         return { done: `${prepared.title}: ${prepared.summary}`, id: applied.id, link: applied.href, warnings: prepared.warnings };
       },
     }));
+  }
+
+  /**
+   * MCP-only writes that carry data the chat never has (a file's bytes): applied
+   * at once through the domain services, like `directTools`.
+   */
+  mcpOnlyTools(ctx: WorkspaceContext): ToolDefinition[] {
+    const attach = {
+      name: "attach_file_to_transaction",
+      description:
+        "Attach a receipt, invoice or screenshot (PNG, JPEG, WebP, GIF, HEIC or PDF, at most 12 MB) to an existing transaction. Find the transaction with search_transactions and pass its id, then either the file itself as base64 (`fileBase64` with `filename`) or the id of a file already uploaded to /api/files (`fileId`). The transaction keeps its other attachments (at most 10).",
+      inputSchema: z.object({
+        transactionId: z.uuid().describe("The id from search_transactions"),
+        fileBase64: z.string().min(8).nullish().describe('The file\'s bytes in base64 (a "data:…;base64," prefix is fine)'),
+        filename: z.string().trim().min(1).max(200).nullish().describe("receipt.jpg, invoice-1042.pdf…; needed with fileBase64"),
+        contentType: z.string().max(100).nullish().describe("image/jpeg, application/pdf…; worked out from the filename when left out"),
+        fileId: z.uuid().nullish().describe("Instead of fileBase64: a file already uploaded to this workspace"),
+      }),
+      run: async (input: {
+        transactionId: string;
+        fileBase64?: string | null;
+        filename?: string | null;
+        contentType?: string | null;
+        fileId?: string | null;
+      }) => {
+        const target = await this.transactions.get(ctx, input.transactionId);
+        if (target.status === "void") throw new Error("That transaction was voided; attach the file to the one that replaced it");
+        let file: { id: string; filename: string; contentType: string; size: number };
+        if (input.fileId) {
+          if (input.fileBase64) throw new Error("Send either fileBase64 or fileId, not both");
+          file = await this.storage.meta(ctx, input.fileId);
+        } else if (input.fileBase64) {
+          const dataUrl = input.fileBase64.match(/^data:([^;,]+)?(?:;[^,]*)?;base64,/i);
+          const body = Buffer.from(dataUrl ? input.fileBase64.slice(dataUrl[0].length) : input.fileBase64, "base64");
+          const filename = input.filename ?? `attachment${extensionFor(input.contentType ?? dataUrl?.[1] ?? "")}`;
+          const contentType = input.contentType ?? dataUrl?.[1] ?? contentTypeFor(filename);
+          if (!contentType) throw new Error(`Say the contentType: "${filename}" has no extension I recognise (use image/jpeg, image/png or application/pdf)`);
+          file = await this.storage.save(ctx, { buffer: body, filename, contentType }, "attachment");
+        } else {
+          throw new Error("Send the file as fileBase64 (with filename), or the fileId of an uploaded file");
+        }
+        const row = await this.transactions.attachFile(ctx, target.id, file.id);
+        return {
+          done: `Attached ${file.filename} to ${row.merchant ?? row.description ?? TYPE_LABELS[row.type]} ${formatMoney(row.amount, row.currency)} on ${formatDay(row.date as Day, "medium")}`,
+          fileId: file.id,
+          transactionId: row.id,
+          link: `/transactions?ids=${row.id}&open=${row.id}`,
+        };
+      },
+    };
+    return [attach as unknown as ToolDefinition];
   }
 
   /**
@@ -548,6 +602,42 @@ export class CopilotActions {
       apply: async (ctx, payload) => {
         const row = await this.transactions.update(ctx, payload.transactionId as string, payload.changes as never);
         return { id: row.id, label: `${TYPE_LABELS[row.type]} ${formatMoney(row.amount, row.currency)}`, href: `/transactions?ids=${row.id}&open=${row.id}` };
+      },
+    });
+
+    add({
+      kind: "void_transaction",
+      contract: transactionVoid,
+      description:
+        "Remove a transaction recorded by mistake or twice: its amounts leave the books and balances, and it stays in the history as voided. Find it first with search_transactions and pass its id. For a duplicate, keep the original and void the extra copies.",
+      inputSchema: z.object({
+        transactionId: z.uuid().describe("The id from search_transactions"),
+        reason: z.string().max(120).nullish().describe('Why, kept in the history: "duplicate", "wrong amount, re-recorded"…'),
+      }),
+      prepare: async (ctx, input) => {
+        const before = await this.transactions.get(ctx, input.transactionId);
+        if (before.status === "void") throw new Error("That transaction is already voided");
+        const what = before.merchant ?? before.description ?? TYPE_LABELS[before.type];
+        return {
+          title: "Void a transaction",
+          summary: `${what} ${formatMoney(before.amount, before.currency)} on ${dayText(before.date)}`,
+          details: [
+            { label: "Transaction", value: what },
+            { label: "Amount", value: formatMoney(before.amount, before.currency) },
+            { label: "Date", value: dayText(before.date) },
+            ...detail("Reason", input.reason),
+          ],
+          warnings: before.status === "posted" ? ["Balances move back as if it never happened"] : [],
+          payload: { transactionId: before.id, reason: input.reason ?? null },
+        };
+      },
+      apply: async (ctx, payload) => {
+        const row = await this.transactions.void(ctx, payload.transactionId as string, (payload.reason as string | null) ?? undefined);
+        return {
+          id: row.id,
+          label: `Voided ${TYPE_LABELS[row.type]} ${formatMoney(row.amount, row.currency)}`,
+          href: `/transactions?ids=${row.id}&open=${row.id}`,
+        };
       },
     });
 
@@ -1066,6 +1156,26 @@ export class CopilotActions {
 
     return specs;
   }
+}
+
+const TYPES_BY_EXTENSION: Record<string, string> = {
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".heic": "image/heic",
+  ".heif": "image/heif",
+  ".pdf": "application/pdf",
+};
+
+function contentTypeFor(filename: string): string | null {
+  const extension = filename.toLowerCase().match(/\.[a-z0-9]+$/)?.[0];
+  return (extension && TYPES_BY_EXTENSION[extension]) || null;
+}
+
+function extensionFor(contentType: string): string {
+  return Object.entries(TYPES_BY_EXTENSION).find(([, type]) => type === contentType.toLowerCase())?.[0] ?? "";
 }
 
 function missingRef(actionId: string): string {

@@ -428,6 +428,28 @@ export class TransactionsService {
     });
   }
 
+  /**
+   * Adds one saved file to a transaction's attachments, keeping the ones it
+   * has (an update replaces the whole set). Attaching the same file again
+   * changes nothing.
+   */
+  async attachFile(ctx: WorkspaceContext, id: string, fileId: string, options: { exec?: Executor } = {}): Promise<TransactionRow> {
+    return this.run(options.exec, async (tx) => {
+      const before = await this.get(ctx, id, tx);
+      if (before.status === "void") throw conflict("A voided transaction cannot be edited", "voided");
+      const existing = (
+        await tx
+          .select({ fileId: transactionAttachments.fileId })
+          .from(transactionAttachments)
+          .where(eq(transactionAttachments.transactionId, id))
+          .orderBy(asc(transactionAttachments.createdAt))
+      ).map((row) => row.fileId);
+      if (existing.includes(fileId)) return before;
+      if (existing.length >= 10) throw unprocessable("A transaction can have at most 10 attachments", "too_many_attachments");
+      return this.update(ctx, id, { attachmentFileIds: [...existing, fileId], reason: "Attachment added" }, { exec: tx });
+    });
+  }
+
   confirm(ctx: WorkspaceContext, id: string, changes: TransactionUpdate = {}, options: { exec?: Executor } = {}) {
     return this.update(ctx, id, { ...changes, status: "posted" }, options);
   }

@@ -109,9 +109,24 @@ export function copilotTools(queries: CopilotQueries, ctx: WorkspaceContext, evi
     }),
     defineTool({
       name: "get_category_breakdown",
-      description: "Spending (or income) by top-level category for a period, largest first, with each category's share.",
-      inputSchema: z.object({ ...period, kind: z.enum(["expense", "income"]).nullish() }),
-      run: (input) => run(queries.categoryBreakdown(ctx, range(input), input.kind ?? "expense")),
+      description:
+        "Spending (or income) by category for a period: the total and every top-level category, largest first, with its share; with subcategories=true, what each is made of. Optionally for one project.",
+      inputSchema: z.object({
+        ...period,
+        kind: z.enum(["expense", "income"]).nullish(),
+        subcategories: z.boolean().nullish().describe("Also break each category into its subcategories"),
+        project: z.string().nullish().describe("Project name, business workspaces only"),
+      }),
+      run: async (input) => {
+        const p = await project(input.project);
+        return run(
+          queries.categoryBreakdown(ctx, range(input), input.kind ?? "expense", {
+            projectId: p?.id,
+            projectName: p?.name,
+            subcategories: input.subcategories ?? false,
+          }),
+        );
+      },
     }),
     defineTool({
       name: "get_top_payees",

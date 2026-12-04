@@ -38,6 +38,8 @@ export type CategoryShare = {
   count: number;
   share: number;
   href: string;
+  /** With `withSubcategories`: what makes up the total, largest first ("(direct)" = booked on the parent itself). */
+  subcategories?: Array<{ categoryId: string; name: string; amount: number; count: number; href: string }>;
 };
 
 /**
@@ -128,7 +130,7 @@ export class AnalyticsService {
     ctx: WorkspaceContext,
     range: Range,
     kind: "expense" | "income" = "expense",
-    filters: { projectId?: string } = {},
+    filters: { projectId?: string; withSubcategories?: boolean } = {},
   ): Promise<CategoryShare[]> {
     const sign =
       kind === "expense"
@@ -152,6 +154,8 @@ export class AnalyticsService {
     const all = await db.select().from(categories).where(eq(categories.workspaceId, ctx.workspaceId));
     const byId = new Map(all.map((c) => [c.id, c]));
     const rolled = new Map<string, { amount: number; count: number }>();
+    // Parent key → the categories booked under it (the parent itself included), unrolled.
+    const parts = new Map<string, Array<{ categoryId: string; amount: number; count: number }>>();
     for (const row of rows) {
       const category = row.categoryId ? byId.get(row.categoryId) : undefined;
       const key = category?.parentId ?? row.categoryId ?? "none";
@@ -159,6 +163,7 @@ export class AnalyticsService {
       current.amount += Number(row.amount);
       current.count += row.count;
       rolled.set(key, current);
+      if (row.categoryId) parts.set(key, [...(parts.get(key) ?? []), { categoryId: row.categoryId, amount: Number(row.amount), count: row.count }]);
     }
     const total = [...rolled.values()].reduce((sum, row) => sum + Math.max(0, row.amount), 0);
     const query = (id: string) =>
@@ -176,6 +181,20 @@ export class AnalyticsService {
           count: row.count,
           share: total ? Math.round((row.amount / total) * 1000) / 10 : 0,
           href: `/transactions?${query(category?.id ?? "none")}`,
+          ...(filters.withSubcategories && category
+            ? {
+                subcategories: (parts.get(id) ?? [])
+                  .filter((part) => part.amount > 0)
+                  .map((part) => ({
+                    categoryId: part.categoryId,
+                    name: part.categoryId === id ? "(direct)" : (byId.get(part.categoryId)?.name ?? "Unknown"),
+                    amount: part.amount,
+                    count: part.count,
+                    href: `/transactions?${query(part.categoryId)}`,
+                  }))
+                  .sort((a, b) => b.amount - a.amount),
+              }
+            : {}),
         };
       })
       .sort((a, b) => b.amount - a.amount);

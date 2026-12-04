@@ -128,6 +128,12 @@ export class CopilotQueries {
   // ------------------------------------------------------------ queries
 
   /** Income, spending and net for a period (transfers, loans, investments excluded). */
+  /** Income, spending and net in minor units of the base currency, for adding workspaces together. */
+  async totals(ctx: WorkspaceContext, range: Range): Promise<{ income: number; expenses: number; net: number }> {
+    const s = await this.analytics.summary(ctx, range);
+    return { income: s.income, expenses: s.expenses, net: s.net };
+  }
+
   async summary(ctx: WorkspaceContext, range: Range, filters: { projectId?: string; projectName?: string } = {}): Promise<QueryResult> {
     const s = await this.analytics.summary(ctx, range, { projectId: filters.projectId });
     const base = { from: range.from, to: range.to, status: "posted", projectId: filters.projectId };
@@ -211,13 +217,30 @@ export class CopilotQueries {
   }
 
   /** Where money went (or came from) by top-level category. */
-  async categoryBreakdown(ctx: WorkspaceContext, range: Range, kind: "expense" | "income" = "expense"): Promise<QueryResult> {
-    const rows = (await this.analytics.byCategory(ctx, range, kind)).slice(0, 8);
+  async categoryBreakdown(
+    ctx: WorkspaceContext,
+    range: Range,
+    kind: "expense" | "income" = "expense",
+    options: { projectId?: string; projectName?: string; subcategories?: boolean } = {},
+  ): Promise<QueryResult> {
+    const rows = await this.analytics.byCategory(ctx, range, kind, { projectId: options.projectId, withSubcategories: options.subcategories });
+    const total = rows.reduce((sum, row) => sum + row.amount, 0);
     return {
       data: {
         period: range,
         kind,
-        categories: rows.map((row) => ({ name: row.name, amount: this.money(ctx, row.amount), sharePercent: row.share, transactions: row.count })),
+        ...(options.projectName ? { project: options.projectName } : {}),
+        currency: ctx.baseCurrency,
+        total: this.money(ctx, total),
+        categories: rows.map((row) => ({
+          name: row.name,
+          amount: this.money(ctx, row.amount),
+          sharePercent: row.share,
+          transactions: row.count,
+          ...(row.subcategories
+            ? { subcategories: row.subcategories.map((sub) => ({ name: sub.name, amount: this.money(ctx, sub.amount), transactions: sub.count })) }
+            : {}),
+        })),
       },
       facts: rows.slice(0, 5).map((row) => ({ label: row.name, value: `${this.money(ctx, row.amount)} · ${row.share}%`, href: row.href })),
       sources: rows.slice(0, 5).map((row) => ({ label: row.name, href: row.href })),

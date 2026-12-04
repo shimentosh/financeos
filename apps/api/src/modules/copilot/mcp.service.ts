@@ -1,7 +1,9 @@
+import { type Day, formatMoney, isDay } from "@financeos/core";
 import { Inject, Injectable, Logger } from "@nestjs/common";
 import { ZodError, z } from "zod";
 import type { WorkspaceContext } from "../../common/context.js";
 import type { ToolDefinition } from "../ai/gateway/types.js";
+import type { KeyWorkspace } from "../integrations/public-api/api-keys.service.js";
 import { CopilotActions } from "./copilot.actions.js";
 import { CopilotQueries } from "./copilot.queries.js";
 import { copilotTools, Evidence } from "./copilot.tools.js";
@@ -16,7 +18,10 @@ export type JsonRpcResponse =
   | { jsonrpc: "2.0"; id: JsonRpcId; result: unknown }
   | { jsonrpc: "2.0"; id: JsonRpcId; error: { code: number; message: string; data?: unknown } };
 
-type McpTool = { definition: ToolDefinition; title: string; readOnly: boolean; idempotent: boolean };
+type McpTool = { definition: ToolDefinition; title: string; readOnly: boolean; idempotent: boolean; destructive?: boolean };
+
+/** Writes that take something out of the books: clients may ask the user before calling them. */
+const DESTRUCTIVE = new Set(["void_transaction"]);
 
 /**
  * The other workspaces an API key with the all_workspaces scope reaches. With
@@ -25,10 +30,13 @@ type McpTool = { definition: ToolDefinition; title: string; readOnly: boolean; i
 export type McpWorkspaces = {
   /** The key has the write scope (some workspaces may still be read-only). */
   write: boolean;
-  list: () => Promise<unknown>;
+  list: () => Promise<{ workspaces: KeyWorkspace[] }>;
   /** The context for a workspace id or name; throws when the key can't reach it. */
   open: (workspace: string) => Promise<{ ctx: WorkspaceContext; canWrite: boolean }>;
 };
+
+/** Tools that already span every workspace, so take no `workspace` argument. */
+const ACROSS_WORKSPACES = new Set(["list_workspaces", "get_totals_all_workspaces"]);
 
 const WORKSPACE_ARG = {
   type: "string",
@@ -58,6 +66,87 @@ const listWorkspacesTool = (workspaces: McpWorkspaces): McpTool => ({
     run: () => workspaces.list(),
   },
   title: "List workspaces",
+  readOnly: true,
+  idempotent: true,
+});
+
+const day = z.string().describe("A date as YYYY-MM-DD");
+
+/**
+ * Income and spending of every workspace the key reaches, side by side (the
+ * company's books and the personal ones), with spending by category and the
+ * combined total per currency. Workspaces in other currencies are never added
+ * together.
+ */
+type WorkspaceTotals =
+  | { ok: true; workspace: KeyWorkspace; currency: string; totals: { income: number; expenses: number; net: number }; categories: unknown }
+  | { ok: false; workspace: KeyWorkspace; error: string };
+
+const totalsAllWorkspacesTool = (workspaces: McpWorkspaces, queries: CopilotQueries): McpTool => ({
+  definition: {
+    name: "get_totals_all_workspaces",
+    description:
+      'Income, spending and net for a period in EVERY workspace this key reaches (business and personal), each with its spending by category, plus the combined total per currency. Use it for "how much did the company and I spend in total".',
+    inputSchema: z.object({
+      from: day,
+      to: day,
+      subcategories: z.boolean().nullish().describe("Also break each category into its subcategories"),
+    }),
+    run: async (input: { from: string; to: string; subcategories?: boolean | null }) => {
+      if (!isDay(input.from) || !isDay(input.to)) throw new Error("from and to must be dates as YYYY-MM-DD");
+      const range = input.from <= input.to ? { from: input.from as Day, to: input.to as Day } : { from: input.to as Day, to: input.from as Day };
+      const { workspaces: list } = await workspaces.list();
+      const results = await Promise.all(
+        list.map(async (workspace): Promise<WorkspaceTotals> => {
+          try {
+            const { ctx } = await workspaces.open(workspace.id);
+            const [totals, breakdown] = await Promise.all([
+              queries.totals(ctx, range),
+              queries.categoryBreakdown(ctx, range, "expense", { subcategories: input.subcategories ?? false }),
+            ]);
+            return { ok: true, workspace, currency: ctx.baseCurrency, totals, categories: breakdown.data.categories };
+          } catch (error) {
+            return { ok: false, workspace, error: errorText(error) };
+          }
+        }),
+      );
+      const combined = new Map<string, { income: number; expenses: number; net: number; workspaces: string[] }>();
+      for (const result of results) {
+        if (!result.ok) continue;
+        const sum = combined.get(result.currency) ?? { income: 0, expenses: 0, net: 0, workspaces: [] };
+        sum.income += result.totals.income;
+        sum.expenses += result.totals.expenses;
+        sum.net += result.totals.net;
+        sum.workspaces.push(result.workspace.name);
+        combined.set(result.currency, sum);
+      }
+      return {
+        period: range,
+        workspaces: results.map((result) =>
+          result.ok
+            ? {
+                name: result.workspace.name,
+                kind: result.workspace.kind,
+                currency: result.currency,
+                income: formatMoney(result.totals.income, result.currency),
+                spending: formatMoney(result.totals.expenses, result.currency),
+                net: formatMoney(result.totals.net, result.currency),
+                spendingByCategory: result.categories,
+              }
+            : { name: result.workspace.name, kind: result.workspace.kind, error: result.error },
+        ),
+        combined: [...combined.entries()].map(([currency, sum]) => ({
+          currency,
+          workspaces: sum.workspaces,
+          income: formatMoney(sum.income, currency),
+          spending: formatMoney(sum.expenses, currency),
+          net: formatMoney(sum.net, currency),
+        })),
+        note: "Transfers, loans, debt payments, investments, asset purchases and owner equity are not income or spending. Workspaces in different currencies are totalled separately, never converted.",
+      };
+    },
+  } as unknown as ToolDefinition,
+  title: "Totals across all workspaces",
   readOnly: true,
   idempotent: true,
 });
@@ -98,11 +187,13 @@ export class McpService {
       .contextTools(ctx, { write: true })
       .filter((tool) => tool.name === "remember" || tool.name === "forget")
       .map((definition) => ({ definition, title: titleOf(definition.name), readOnly: false, idempotent: true }));
-    const writes = this.actions.directTools(ctx).map((definition) => ({
+    const writes = [...this.actions.directTools(ctx), ...this.actions.mcpOnlyTools(ctx)].map((definition) => ({
       definition,
       title: titleOf(definition.name),
       readOnly: false,
-      idempotent: false,
+      // Voiding twice changes nothing; attaching the same file twice neither.
+      idempotent: definition.name === "void_transaction",
+      destructive: DESTRUCTIVE.has(definition.name),
     }));
     return [...read, ...memory, ...writes];
   }
@@ -119,7 +210,7 @@ export class McpService {
       "Money in tool inputs is in major units (500 for ৳500). Figures in results are already formatted; quote them as given and don't convert currencies yourself.",
       "Transfers between the user's own accounts, loans, debt payments, investments, asset purchases and owner equity are not income or spending.",
       canWrite
-        ? "Write tools change the books immediately. Confirm amounts, dates and accounts with the user before calling them, and record several items as separate calls. Large amounts may be held for review in the app."
+        ? "Write tools change the books immediately. Confirm amounts, dates and accounts with the user before calling them, and record several items as separate calls. Large amounts may be held for review in the app. To fix a mistake, update_transaction changes a transaction and void_transaction takes one out of the books (for a duplicate, void the extra copies and keep the original). attach_file_to_transaction adds a receipt or invoice to a transaction."
         : workspaces
           ? "This API key can't change this workspace: you can look things up here but not change anything."
           : "This API key is read-only: you can look things up but not change anything.",
@@ -152,14 +243,22 @@ export class McpService {
         return ok({});
       case "tools/list": {
         // With several workspaces, list the write tools too: another workspace may allow them.
-        const listed = workspaces ? [listWorkspacesTool(workspaces), ...this.tools(ctx, workspaces.write)] : this.tools(ctx, canWrite);
+        const listed = workspaces
+          ? [listWorkspacesTool(workspaces), totalsAllWorkspacesTool(workspaces, this.queries), ...this.tools(ctx, workspaces.write)]
+          : this.tools(ctx, canWrite);
         return ok({
           tools: listed.map((tool) => ({
             name: tool.definition.name,
             title: tool.title,
             description: tool.definition.description,
-            inputSchema: inputSchemaOf(tool.definition.inputSchema, workspaces !== undefined && tool.definition.name !== "list_workspaces"),
-            annotations: { title: tool.title, readOnlyHint: tool.readOnly, destructiveHint: false, idempotentHint: tool.idempotent, openWorldHint: false },
+            inputSchema: inputSchemaOf(tool.definition.inputSchema, workspaces !== undefined && !ACROSS_WORKSPACES.has(tool.definition.name)),
+            annotations: {
+              title: tool.title,
+              readOnlyHint: tool.readOnly,
+              destructiveHint: tool.destructive ?? false,
+              idempotentHint: tool.idempotent,
+              openWorldHint: false,
+            },
           })),
         });
       }
@@ -177,7 +276,9 @@ export class McpService {
         const tool =
           workspaces && name === "list_workspaces"
             ? listWorkspacesTool(workspaces)
-            : this.tools(target.ctx, target.canWrite).find((t) => t.definition.name === name);
+            : workspaces && name === "get_totals_all_workspaces"
+              ? totalsAllWorkspacesTool(workspaces, this.queries)
+              : this.tools(target.ctx, target.canWrite).find((t) => t.definition.name === name);
         if (!tool) {
           const exists = this.tools(target.ctx, true).some((t) => t.definition.name === name);
           if (exists && workspaces?.write) {

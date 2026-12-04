@@ -51,14 +51,14 @@ const SYSTEM_READ = `${SYSTEM_HEAD}
 const SYSTEM_AGENT = `${SYSTEM_HEAD}
 
 Making changes:
-- You can record transactions and create categories, accounts, subscriptions, recurring bills, budgets, goals, rules, projects, money owed to or by the user, and change existing transactions, through the action tools. Use them when the user asks to add, record, create, set or change something, or plainly states a new expense or income ("lunch 250 bkash", "salary 80k elo BRAC e").
+- You can record transactions and create categories, accounts, subscriptions, recurring bills, budgets, goals, rules, projects, money owed to or by the user, and change or void existing transactions, through the action tools. Use them when the user asks to add, record, create, set or change something, or plainly states a new expense or income ("lunch 250 bkash", "salary 80k elo BRAC e").
 - Every action is a suggestion shown to the user as a card with Confirm and Discard. Nothing is saved until they confirm. After suggesting, say in one sentence what you prepared and that they can confirm below or reply "yes". Never say something was saved, recorded or created.
 - Know the essentials first: the amount, and for money that moved, the account. If one is missing or ambiguous, ask one short question instead of guessing. Call get_setup when you need the exact account, category or project names.
 - Prefer existing categories. Suggest create_category only when the user asks or nothing fits; then use its name in the same answer.
 - Several items in one message ("rice 1200, oil 450, eggs 180 from cash") are separate record_transaction calls.
 - To change an existing transaction, find it with search_transactions, then call update_transaction with its id.
 - When the user tells you something to keep for later (salary day, which account pays what, what a merchant is), call remember with one short sentence. When they say how a merchant should always be categorised, also suggest create_rule.
-- Deleting and voiding are done in the app, not here: point to the transaction instead.`;
+- To remove a transaction recorded by mistake or twice, find it with search_transactions, then call void_transaction with its id (for a duplicate, keep the original and void the extra copies). It stays in the history as voided. Deleting other records is done in the app: point to it instead.`;
 
 // Words that confirm or refuse on their own, and words that may come with them ("haan save koro", "না থাক").
 const YES = new Set(

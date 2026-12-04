@@ -55,6 +55,10 @@ const nextConfig: NextConfig = {
   },
   experimental: {
     serverActions: { bodySizeLimit: "12mb" },
+    // Requests through src/proxy.ts (the /api rewrite included) are cut at
+    // 10 MB by default; MCP clients send attachments inline as base64, which
+    // the API accepts up to 17 MB (MCP_BODY_LIMIT).
+    proxyClientMaxBodySize: "17mb",
   },
   // The browser only ever talks to this origin: /api/* is proxied to the
   // NestJS API, so Better Auth's session cookie stays first-party.
